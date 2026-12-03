@@ -312,6 +312,10 @@ pub(crate) const EDITOR_METHODS: &[(&str, bool)] = &[
     ("selected_range", true),
     ("set_selected_range", false),
     ("replace", false),
+    ("select_next_occurrence", false),
+    ("refresh_semantic_tokens", false),
+    ("completion_open", true),
+    ("show_completions", false),
 ];
 pub(crate) fn invoke_editor(
     entity: &Entity<EditorState>,
@@ -333,6 +337,19 @@ pub(crate) fn invoke_editor(
         ("replace", [text]) => {
             let text = string(text)?;
             entity.update(cx, |state, cx| state.replace(text, window, cx));
+            Ok(Data::Null)
+        }
+        ("select_next_occurrence", []) => {
+            entity.update(cx, |state, cx| state.select_next_occurrence(cx));
+            Ok(Data::Null)
+        }
+        ("refresh_semantic_tokens", []) => {
+            entity.update(cx, |state, cx| state.refresh_semantic_tokens(window, cx));
+            Ok(Data::Null)
+        }
+        ("completion_open", []) => Ok(Data::Boolean(entity.read(cx).completion_menu_state().open)),
+        ("show_completions", []) => {
+            entity.update(cx, |state, cx| state.show_completions(window, cx));
             Ok(Data::Null)
         }
         _ => bail!("invalid arguments for editor state operation `{name}`"),

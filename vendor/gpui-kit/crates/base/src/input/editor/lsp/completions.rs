@@ -237,6 +237,7 @@ impl InputBaseState<EditorMode> {
         }
 
         let Some(provider) = self.extras.lsp.completion_provider.clone() else {
+            self.hide_context_menu(cx);
             return;
         };
 
@@ -254,8 +255,23 @@ impl InputBaseState<EditorMode> {
         };
 
         if !provider.is_completion_trigger(start, new_text, cx) {
+            // HERDR (B46): the edit kept the menu open for this; it ends the word.
+            self.hide_context_menu(cx);
             return;
         }
+
+        // HERDR (B45): a trigger character (`.`, `::`) isn't part of the word the
+        // menu filters on: the word starts after it, so `std::` shows every item
+        // and `std::c` those starting with `c`.
+        let start = if new_text
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+        {
+            start
+        } else {
+            new_offset
+        };
 
         // `trigger_start_offset` latches where the word a menu was opened for
         // begins, so later keystrokes refine the same query instead of starting
@@ -277,6 +293,7 @@ impl InputBaseState<EditorMode> {
         });
         let start_offset = latched.unwrap_or(start);
         if new_offset < start_offset {
+            self.hide_context_menu(cx);
             return;
         }
 
@@ -438,8 +455,9 @@ impl InputBaseState<EditorMode> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let closes_overlay =
-            crate::input::Enter::is_primary(&*action) || action.partial_eq(&crate::input::Escape);
+        let closes_overlay = crate::input::Enter::is_primary(&*action)
+            || action.partial_eq(&crate::input::Escape)
+            || action.partial_eq(&crate::input::IndentInline);
         let kind = if self.extras.context_menu_content.completion.open {
             Some(super::InputOverlayKind::Completion)
         } else if self.extras.context_menu_content.code_action.open {

@@ -311,6 +311,14 @@ impl EditorState {
         &mut self.extras.lsp
     }
 
+    /// HERDR (B42): fetch the semantic tokens again without an edit, for a
+    /// provider installed after the text, or a server that asks for a refresh
+    /// (`workspace/semanticTokens/refresh`).
+    pub fn refresh_semantic_tokens(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) {
+        let text = self.text.clone();
+        self.extras.lsp.update_semantic_tokens(&text, window, cx);
+    }
+
     /// Syntax context at `offset`, or `Code` when the language has no provider.
     pub(crate) fn syntax_context_at(&self, offset: usize) -> super::SyntaxContext {
         self.mode.syntax_context_at(&self.text, offset)

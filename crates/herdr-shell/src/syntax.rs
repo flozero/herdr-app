@@ -6,13 +6,23 @@ use gpui_base::input::{
     EditorState, FoldRange, HighlightStyleResolver, InputEdit, InputHighlighter, Rope,
 };
 use syntect::{
-    parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet},
+    parsing::{ParseState, Scope, ScopeStack, SyntaxDefinition, SyntaxReference, SyntaxSet},
     util::LinesWithEndings,
 };
 
 /// Loading the default syntax definitions deserializes a few megabytes, so share
 /// one set across every highlighter instance.
-static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
+static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(|| {
+    let mut builder = SyntaxSet::load_defaults_newlines().into_builder();
+    // HERDR: grammars the defaults lack.
+    for source in [include_str!("syntaxes/TOML.sublime-syntax")] {
+        match SyntaxDefinition::load_from_str(source, true, None) {
+            Ok(syntax) => builder.add(syntax),
+            Err(error) => tracing::warn!("syntax grammar not loaded: {error}"),
+        }
+    }
+    builder.build()
+});
 
 /// A small, WASM-compatible example adapter for Base's parser-independent
 /// highlighting API. Syntect identifies scopes; the application-owned resolver
@@ -418,6 +428,35 @@ mod tests {
         assert!(find_syntax("rust").is_some());
         assert!(find_syntax("rs").is_some());
         assert!(find_syntax("unknown-language").is_none());
+        assert!(find_syntax("toml").is_some());
+    }
+
+    #[test]
+    fn toml_shows_tables_keys_and_values() {
+        let text = "# deps\n[package]\nname = \"herdr\" # x\nversion.workspace = true\n[[bin]]\npath = 'src/main.rs'\nn = [1, 0x1f, 2.5e3, { a = \"\\n\" }]\nd = 1979-05-27T07:32:00Z\ns = \"\"\"\nmulti\n\"\"\"\nafter = false\n";
+        let names = highlight_names("toml", text);
+        for expected in [
+            ("# deps", "comment"),
+            ("# x", "comment"),
+            ("package", "type"),
+            ("bin", "type"),
+            ("name", "property"),
+            ("version.workspace", "property"),
+            ("a", "property"),
+            ("herdr", "string"),
+            ("src/main.rs", "string"),
+            ("multi", "string"),
+            ("\\n", "string.escape"),
+            ("true", "boolean"),
+            ("false", "boolean"),
+            ("1", "number"),
+            ("0x1f", "number"),
+            ("2.5e3", "number"),
+            ("1979-05-27T07:32:00Z", "constant"),
+            ("after", "property"),
+        ] {
+            assert!(names.contains(&expected), "{expected:?} not in {names:?}");
+        }
     }
 
     fn highlight_names<'a>(language: &str, text: &'a str) -> Vec<(&'a str, &'static str)> {

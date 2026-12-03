@@ -3453,6 +3453,13 @@ impl<M: InputModeKind> InputBaseState<M> {
     }
 
     pub(super) fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        // HERDR (B43): with nothing selected, cut each cursor's whole line, as VS Code does.
+        if self.is_multi_line() && !self.masked && self.selections.iter().all(|s| s.start == s.end)
+        {
+            self.cut_lines(window, cx);
+            return;
+        }
+
         if !self.is_copyable() {
             return;
         }
@@ -3463,6 +3470,45 @@ impl<M: InputModeKind> InputBaseState<M> {
 
         self.undo_manager.set_pending_intent(EditIntent::Atomic);
         self.replace_text_in_range_silent(None, "", window, cx);
+    }
+
+    /// HERDR (B43): cuts the line of every cursor, with its line break, and puts
+    /// them on the clipboard one per line. The last line, which has no break
+    /// after it, takes the one before it.
+    fn cut_lines(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_editable() {
+            return;
+        }
+        let text = self.text.to_string();
+        let mut rows: Vec<usize> = self
+            .selections
+            .iter()
+            .map(|s| self.text.offset_to_point(s.start).row)
+            .collect();
+        rows.sort_unstable();
+        rows.dedup();
+        let mut copied = String::new();
+        let mut edits: Vec<(Range<usize>, String)> = Vec::with_capacity(rows.len());
+        for row in rows {
+            let start = self.text.line_start_offset(row);
+            let end = self.text.line_end_offset(row);
+            copied.push_str(&text[start..end]);
+            copied.push('\n');
+            let range = if end < text.len() {
+                start..end + 1
+            } else if start > 0 {
+                start - 1..end
+            } else {
+                start..end
+            };
+            if edits.last().is_some_and(|(last, _)| last.end > range.start) {
+                continue;
+            }
+            edits.push((range, String::new()));
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(copied));
+        self.undo_manager.set_pending_intent(EditIntent::Atomic);
+        self.replace_text_in_ranges(&edits, window, cx);
     }
 
     pub(super) fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
@@ -3972,6 +4018,50 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.selections.merge_overlapping();
         self.scroll_to(end, None, cx);
         cx.notify();
+    }
+
+    /// HERDR (B41): VS Code's Ctrl-D. With one empty selection, selects the
+    /// word at the caret (or just before it). Otherwise adds the next
+    /// occurrence of the newest selection's text after it, wrapping to the
+    /// start, as one more selection. Does nothing when every occurrence is
+    /// already selected.
+    pub fn select_next_occurrence(&mut self, cx: &mut Context<Self>) {
+        let Some(newest) = self.selections.iter().max_by_key(|s| s.id).copied() else {
+            return;
+        };
+        let text = self.text.to_string();
+        if newest.start == newest.end {
+            if !self.selections.is_single() {
+                return;
+            }
+            let is_word = |c: char| c.is_alphanumeric() || c == '_';
+            let at = newest.start;
+            let offset = match self.text.char_at(at) {
+                Some(c) if is_word(c) => at,
+                _ if at > 0 => self.text.clip_offset(at - 1, Bias::Left),
+                _ => return,
+            };
+            if let Some(range) = self.text.word_range(offset)
+                && text
+                    .get(range.clone())
+                    .is_some_and(|word| word.chars().any(is_word))
+            {
+                self.set_selected_range(range, cx);
+            }
+            return;
+        }
+
+        let Some(needle) = text.get(newest.start..newest.end) else {
+            return;
+        };
+        let taken: Vec<usize> = self.selections.iter().map(|s| s.start).collect();
+        let after = text[newest.end..]
+            .match_indices(needle)
+            .map(|(at, _)| newest.end + at);
+        let before = text[..newest.start].match_indices(needle).map(|(at, _)| at);
+        if let Some(start) = after.chain(before).find(|start| !taken.contains(start)) {
+            self.add_selection(start..start + needle.len(), cx);
+        }
     }
 
     /// Resolve a mouse position to a byte offset in the text.
@@ -4665,7 +4755,16 @@ impl<M: InputModeKind> InputBaseState<M> {
 
         // Every edit invalidates provider responses for the previous document,
         // including deletion and indentation which do not trigger completion.
-        M::hide_context_menu(self, cx);
+        // HERDR (B46): except typing a letter of the word the completion menu
+        // is for: the menu stays, filtered on the longer word, and
+        // `on_text_typed` asks again (or closes it) right after.
+        let continues_word = !self.silent_replace_text
+            && edits.len() == 1
+            && !edits[0].1.is_empty()
+            && edits[0].1.chars().all(|c| c.is_alphanumeric() || c == '_');
+        if !continues_word {
+            M::hide_context_menu(self, cx);
+        }
         M::clear_inline_completion(self, cx);
 
         // Sort descending by start so applying front-of-vec first edits the
@@ -11665,6 +11764,111 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_select_next_occurrence(cx: &mut TestAppContext) {
+        let view = InputView::<EditorMode>::new(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let ranges = |cx: &VisualTestContext| {
+            view.input.read_with(cx, |state, _| {
+                let mut ranges: Vec<Range<usize>> =
+                    state.selections.iter().map(|s| s.start..s.end).collect();
+                ranges.sort_by_key(|r| r.start);
+                ranges
+            })
+        };
+        cx.update(|window, cx| {
+            view.input.update(cx, |state, cx| {
+                state.focus(window, cx);
+                state.set_value("foo bar foo foo", window, cx);
+                // The caret just after a word takes that word.
+                state.set_selected_range(11..11, cx);
+                state.select_next_occurrence(cx);
+            });
+        });
+        assert_eq!(ranges(&cx), vec![8..11]);
+        cx.update(|_, cx| {
+            view.input
+                .update(cx, |state, cx| state.select_next_occurrence(cx))
+        });
+        assert_eq!(ranges(&cx), vec![8..11, 12..15]);
+        // Past the last one it wraps to the start, then stops once all are taken.
+        for _ in 0..2 {
+            cx.update(|_, cx| {
+                view.input
+                    .update(cx, |state, cx| state.select_next_occurrence(cx))
+            });
+        }
+        assert_eq!(ranges(&cx), vec![0..3, 8..11, 12..15]);
+        cx.simulate_keystrokes("x");
+        view.input.read_with(&cx, |state, _| {
+            assert_eq!(state.text.to_string(), "x bar x x")
+        });
+    }
+
+    #[gpui::test]
+    fn test_cut_without_selection_cuts_the_lines(cx: &mut TestAppContext) {
+        let view = InputView::<EditorMode>::new(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        cx.update(|window, cx| {
+            view.input.update(cx, |state, cx| {
+                state.focus(window, cx);
+                state.set_value("one\ntwo\nthree", window, cx);
+                state.set_selected_range(5..5, cx);
+                state.cut(&Cut, window, cx);
+                assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), "two\n");
+                assert_eq!(state.value(), "one\nthree");
+                // The last line takes the line break before it.
+                state.set_selected_range(6..6, cx);
+                state.cut(&Cut, window, cx);
+                assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), "three\n");
+                assert_eq!(state.value(), "one");
+                // A selection is cut as before.
+                state.set_selected_range(0..2, cx);
+                state.cut(&Cut, window, cx);
+                assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), "on");
+                assert_eq!(state.value(), "e");
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn test_completion_replaces_the_word_typed_since_its_request(cx: &mut TestAppContext) {
+        let view = InputView::<EditorMode>::new(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        cx.update(|window, cx| {
+            view.input.update(cx, |state, cx| {
+                state.focus(window, cx);
+                // The server answered for "va"; "l" was typed since.
+                state.set_value("x val", window, cx);
+                state.set_selected_range(5..5, cx);
+                let edit = lsp_types::TextEdit {
+                    range: lsp_types::Range::new(
+                        lsp_types::Position::new(0, 2),
+                        lsp_types::Position::new(0, 4),
+                    ),
+                    new_text: "value".into(),
+                };
+                let item = lsp_types::CompletionItem {
+                    label: "value".into(),
+                    text_edit: Some(lsp_types::CompletionTextEdit::Edit(edit)),
+                    ..Default::default()
+                };
+                state.insert_completion(&item, 2..5, window, cx);
+                assert_eq!(state.value(), "x value");
+                // An item with only an insert text replaces the word too.
+                state.set_value("x val", window, cx);
+                state.set_selected_range(5..5, cx);
+                let item = lsp_types::CompletionItem {
+                    label: "value".into(),
+                    insert_text: Some("value".into()),
+                    ..Default::default()
+                };
+                state.insert_completion(&item, 2..5, window, cx);
+                assert_eq!(state.value(), "x value");
+            });
+        });
+    }
+
+    #[gpui::test]
     fn test_add_selection_preserves_crlf_boundaries(cx: &mut TestAppContext) {
         let view = InputView::build_textarea(cx, |state| state.default_value("a\r\nb"));
         let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
@@ -11722,6 +11926,80 @@ mod tests {
                 }
             });
         });
+    }
+
+    #[gpui::test]
+    fn test_completion_menu_stays_open_while_typing(cx: &mut TestAppContext) {
+        use crate::input::CompletionProvider;
+        use gpui::Task;
+        use lsp_types::{CompletionContext, CompletionItem, CompletionResponse};
+        use std::time::Duration;
+
+        struct Provider;
+
+        impl CompletionProvider for Provider {
+            fn is_completion_trigger(&self, _: usize, text: &str, _: &mut App) -> bool {
+                text.chars().last().is_some_and(|c| c.is_alphanumeric() || c == ':')
+            }
+
+            fn completions(
+                &self,
+                _: &Rope,
+                _: usize,
+                _: CompletionContext,
+                _: &mut Window,
+                cx: &mut App,
+            ) -> Task<anyhow::Result<CompletionResponse>> {
+                let item = |label: &str| CompletionItem {
+                    label: label.into(),
+                    ..Default::default()
+                };
+                let items = vec![item("value"), item("valid")];
+                // A server answers later: the menu must not close meanwhile.
+                let timer = cx.background_executor().timer(Duration::from_millis(50));
+                cx.background_executor().spawn(async move {
+                    timer.await;
+                    Ok(CompletionResponse::Array(items))
+                })
+            }
+        }
+
+        let view = InputView::<EditorMode>::new(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        cx.update(|window, cx| {
+            view.input.update(cx, |state, cx| {
+                state.focus(window, cx);
+                state.set_value("x ", window, cx);
+                state.set_selected_range(2..2, cx);
+                state.extras.lsp.completion_provider = Some(Rc::new(Provider));
+            });
+        });
+        for (key, query) in [
+            ("v", "v"),
+            ("a", "va"),
+            ("l", "val"),
+            (":", ""),
+            (":", ""),
+            ("v", "v"),
+        ] {
+            cx.simulate_keystrokes(key);
+            // Still open while the answer for the longer word is on its way,
+            // except after `:`, which isn't part of the word.
+            if key != ":" && query != "v" {
+                view.input.read_with(&cx, |state, _| {
+                    let menu = &state.extras.context_menu_content.completion;
+                    assert!(menu.open, "menu closed while waiting after {query:?}");
+                    assert_eq!(menu.query, query);
+                });
+            }
+            cx.executor().advance_clock(Duration::from_millis(100));
+            cx.run_until_parked();
+            view.input.read_with(&cx, |state, _| {
+                let menu = &state.extras.context_menu_content.completion;
+                assert!(menu.open, "menu closed after {query:?}");
+                assert_eq!(menu.query, query);
+            });
+        }
     }
 
     #[gpui::test]
