@@ -21590,6 +21590,10 @@ declare module "gpui-base" {
     definition?: (request: EditorLspRequest, cx: Context) => unknown;
     show_document?: (params: EditorShowDocument, cx: Context) => void;
     hover_trigger?: "pointer" | "selection";
+    /** The whole document's semantic tokens, as `textDocument/semanticTokens/full` answers (`{ data }`), coloured by `semantic_legend`. */
+    semantic_tokens?: (request: {}, cx: Context) => unknown;
+    /** The editor highlight name of each token type index ("type", "function", …; "" leaves it uncoloured). */
+    semantic_legend?: string[];
   }
 
   // HERDR: built-in source editing and read-only code viewing.
@@ -21602,6 +21606,14 @@ declare module "gpui-base" {
     set_selected_range(range: InputRange): void;
     /** Replaces the selection with `text`, as typing would (one undo step). */
     replace(text: string): void;
+    /** VS Code's Ctrl-D: selects the word at the caret, then adds the next occurrence of the selection as one more cursor. */
+    select_next_occurrence(): void;
+    /** Asks the `semantic_tokens` handler again, without an edit. */
+    refresh_semantic_tokens(): void;
+    /** Whether the completion menu is open. */
+    completion_open(): boolean;
+    /** Opens the completion menu for the word at the caret, as if the user had asked for it. */
+    show_completions(): void;
     on(event: "change" | "submit" | "focus" | "blur" | "paste_other" | "scroll", handler: (event: InputEvent, cx: Context) => void): boolean;
     /** Changes the indent once the file's style is known. `hard_tabs` defaults to false. */
     set_tab_size(tab_size: number, hard_tabs?: boolean): void;

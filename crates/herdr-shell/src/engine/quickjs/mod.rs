@@ -7338,6 +7338,10 @@ globalThis.__gpui = (() => {
           selected_range: () => __editor_text_call(handle, "selected_range", []),
           set_selected_range: (range) => __editor_text_call(handle, "set_selected_range", [range]),
           replace: (text) => __editor_text_call(handle, "replace", [String(text)]),
+          select_next_occurrence: () => __editor_text_call(handle, "select_next_occurrence", []),
+          refresh_semantic_tokens: () => __editor_text_call(handle, "refresh_semantic_tokens", []),
+          completion_open: () => __editor_text_call(handle, "completion_open", []),
+          show_completions: () => __editor_text_call(handle, "show_completions", []),
           value: () => __editor_value(handle),
           set_value: (value) => __editor_set_value(handle, String(value)),
           on: (event, handler) => __editor_on(handle, String(event), handler),
@@ -7349,6 +7353,7 @@ globalThis.__gpui = (() => {
               hover: options.hover,
               definition: options.definition,
               show_document: options.show_document,
+              semantic_tokens: options.semantic_tokens,
             };
             for (const [kind, handler] of Object.entries(handlers)) {
               if (handler !== undefined && typeof handler !== "function") {
@@ -7363,6 +7368,8 @@ globalThis.__gpui = (() => {
               hover: provided("hover"),
               definition: provided("definition"),
               show_document: provided("show_document"),
+              semantic_tokens: provided("semantic_tokens"),
+              semantic_legend: (options.semantic_legend ?? []).map(String),
               hover_trigger: options.hover_trigger === undefined || options.hover_trigger === null ? null : String(options.hover_trigger),
             };
             __editor_lsp(handle, JSON.stringify(settings), (kind, request, settle, cx) => {

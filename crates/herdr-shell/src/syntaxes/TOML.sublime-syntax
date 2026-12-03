@@ -1,0 +1,134 @@
+%YAML 1.2
+---
+# HERDR: TOML (Cargo.toml, pyproject.toml), which syntect's default grammars lack.
+# Keys are `meta.mapping.key` (property), table names `entity.name.type` (type).
+name: TOML
+file_extensions: [toml]
+scope: source.toml
+
+variables:
+  bare_key: '[A-Za-z0-9_-]+'
+  quoted_key: '"(?:[^"\\]|\\.)*"|''[^'']*'''
+  key: '(?:{{bare_key}}|{{quoted_key}})(?:\s*\.\s*(?:{{bare_key}}|{{quoted_key}}))*'
+  hex: '[0-9A-Fa-f]'
+  date: '\d{4}-\d{2}-\d{2}'
+  time: '\d{2}:\d{2}:\d{2}(?:\.\d+)?'
+  offset: '(?:[Zz]|[+-]\d{2}:\d{2})'
+
+contexts:
+  main:
+    - include: comments
+    - match: '(\[\[)\s*({{key}})\s*(\]\])'
+      captures:
+        1: punctuation.definition.table.array.begin.toml
+        2: entity.name.type.table.array.toml
+        3: punctuation.definition.table.array.end.toml
+    - match: '(\[)\s*({{key}})\s*(\])'
+      captures:
+        1: punctuation.definition.table.begin.toml
+        2: entity.name.type.table.toml
+        3: punctuation.definition.table.end.toml
+    - include: key_value
+
+  key_value:
+    - match: '({{key}})\s*(=)'
+      captures:
+        1: meta.mapping.key.toml
+        2: keyword.operator.assignment.toml
+      push: value
+
+  comments:
+    - match: '#'
+      push:
+        - meta_scope: comment.line.number-sign.toml
+        - match: '$\n?'
+          pop: true
+
+  # One value after `=` or in an array, then back to what holds it.
+  value:
+    - match: '"""'
+      scope: punctuation.definition.string.begin.toml
+      set: basic_multiline
+    - match: "'''"
+      scope: punctuation.definition.string.begin.toml
+      set: literal_multiline
+    - match: '"'
+      scope: punctuation.definition.string.begin.toml
+      set: basic_string
+    - match: "'"
+      scope: punctuation.definition.string.begin.toml
+      set: literal_string
+    - match: '\['
+      scope: punctuation.definition.array.begin.toml
+      set: array
+    - match: '\{'
+      scope: punctuation.definition.inline-table.begin.toml
+      set: inline_table
+    - match: '{{date}}(?:[Tt ]{{time}}{{offset}}?)?|{{time}}'
+      scope: constant.other.datetime.toml
+      pop: true
+    - match: '\b(?:true|false)\b'
+      scope: constant.language.boolean.toml
+      pop: true
+    - match: '[+-]?(?:0x{{hex}}[0-9A-Fa-f_]*|0o[0-7][0-7_]*|0b[01][01_]*|inf\b|nan\b|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d[\d_]*)?)'
+      scope: constant.numeric.toml
+      pop: true
+    - match: '(?=[\]},#]|$)'
+      pop: true
+    - match: '[^\s\]},#]+'
+      scope: invalid.illegal.toml
+      pop: true
+
+  escapes:
+    - match: '\\(?:[btnfre"\\]|u{{hex}}{4}|U{{hex}}{8})'
+      scope: constant.character.escape.toml
+
+  basic_string:
+    - meta_scope: string.quoted.double.toml
+    - include: escapes
+    - match: '"'
+      scope: punctuation.definition.string.end.toml
+      pop: true
+    - match: '$\n?'
+      pop: true
+
+  literal_string:
+    - meta_scope: string.quoted.single.toml
+    - match: "'"
+      scope: punctuation.definition.string.end.toml
+      pop: true
+    - match: '$\n?'
+      pop: true
+
+  basic_multiline:
+    - meta_scope: string.quoted.triple.toml
+    - include: escapes
+    - match: '\\\s*$'
+      scope: constant.character.escape.toml
+    - match: '"{3,5}'
+      scope: punctuation.definition.string.end.toml
+      pop: true
+
+  literal_multiline:
+    - meta_scope: string.quoted.triple.toml
+    - match: "'{3,5}"
+      scope: punctuation.definition.string.end.toml
+      pop: true
+
+  array:
+    - match: '\]'
+      scope: punctuation.definition.array.end.toml
+      pop: true
+    - include: comments
+    - match: ','
+      scope: punctuation.separator.array.toml
+    - match: '(?=[^\s\]},#])'
+      push: value
+
+  inline_table:
+    - match: '\}'
+      scope: punctuation.definition.inline-table.end.toml
+      pop: true
+    - match: ','
+      scope: punctuation.separator.inline-table.toml
+    - include: key_value

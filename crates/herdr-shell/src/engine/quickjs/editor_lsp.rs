@@ -7,11 +7,13 @@ use std::{
 use anyhow::{Result, anyhow};
 use gpui::{App, Entity, Subscription, Task, WeakEntity, Window};
 use gpui_base::input::{
-    CompletionProvider, DefinitionProvider, EditorState, HoverProvider, Rope, RopeExt,
+    CompletionProvider, DefinitionProvider, DocumentRangeSemanticTokensProvider, EditorState,
+    HoverProvider, Rope, RopeExt,
 };
 use lsp_types::{
     CompletionContext, CompletionResponse, CompletionTriggerKind, GotoDefinitionResponse, Hover,
-    Location, LocationLink, ShowDocumentParams, TextEdit,
+    Location, LocationLink, SemanticTokenType, SemanticTokens, SemanticTokensLegend,
+    ShowDocumentParams, TextEdit,
 };
 use rquickjs::{Function, Persistent, Value};
 
@@ -31,6 +33,10 @@ pub(super) struct LspOptions {
     definition: bool,
     show_document: bool,
     hover_trigger: Option<String>,
+    /// HERDR: the script answers `textDocument/semanticTokens/full`, and names
+    /// each token type index by an editor highlight name ("" for none).
+    semantic_tokens: bool,
+    semantic_legend: Vec<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -188,6 +194,7 @@ pub(super) struct ScriptLsp {
     dispatch: Weak<Persistent<Function<'static>>>,
     owner: InputCallbackOwner,
     trigger_characters: Vec<String>,
+    semantic_legend: Vec<String>,
 }
 
 impl ScriptLsp {
@@ -206,6 +213,7 @@ impl ScriptLsp {
             dispatch,
             owner: InputCallbackOwner::current(),
             trigger_characters: options.trigger_characters,
+            semantic_legend: options.semantic_legend,
         });
         let show_document = options.show_document.then(|| {
             let lsp = lsp.clone();
@@ -234,6 +242,12 @@ impl ScriptLsp {
                 .definition
                 .then(|| lsp.clone() as Rc<dyn DefinitionProvider>);
             providers.show_document = show_document;
+            providers.semantic_tokens_provider = options
+                .semantic_tokens
+                .then(|| lsp.clone() as Rc<dyn DocumentRangeSemanticTokensProvider>);
+            if options.semantic_tokens {
+                state.refresh_semantic_tokens(window, cx);
+            }
             cx.notify();
         });
         (options.hover && trigger == HoverTrigger::Selection)
@@ -390,6 +404,36 @@ impl DefinitionProvider for ScriptLsp {
                 }
                 Some(GotoDefinitionResponse::Link(links)) => links,
             })
+        })
+    }
+}
+
+impl DocumentRangeSemanticTokensProvider for ScriptLsp {
+    fn legend(&self) -> SemanticTokensLegend {
+        SemanticTokensLegend {
+            token_types: self
+                .semantic_legend
+                .iter()
+                .map(|name| SemanticTokenType::from(name.clone()))
+                .collect(),
+            token_modifiers: vec![],
+        }
+    }
+
+    fn semantic_tokens(
+        &self,
+        _text: &Rope,
+        _range: Range<usize>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<SemanticTokens>> {
+        let Some(lsp) = self.rc() else {
+            return Task::ready(Ok(SemanticTokens::default()));
+        };
+        let answer = lsp.request("semantic_tokens", serde_json::json!({}), window, cx);
+        cx.foreground_executor().spawn(async move {
+            let tokens: Option<SemanticTokens> = decode(answer.await?)?;
+            Ok(tokens.unwrap_or_default())
         })
     }
 }

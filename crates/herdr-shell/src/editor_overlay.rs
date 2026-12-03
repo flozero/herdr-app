@@ -11,7 +11,10 @@ use gpui::{
 };
 use gpui_base::{
     TextView,
-    input::{DiagnosticSeverity, EditorState, Enter, Escape, InputOverlayKind, MoveDown, MoveUp},
+    input::{
+        DiagnosticSeverity, EditorState, Enter, Escape, IndentInline, InputOverlayKind, MoveDown,
+        MoveUp,
+    },
 };
 use lsp_types::{CompletionItem, Hover, HoverContents, MarkedString};
 
@@ -66,7 +69,8 @@ impl EditorOverlay {
         if action.partial_eq(&Escape) {
             return true;
         }
-        if Enter::is_primary(&*action) {
+        // HERDR: Tab accepts the item too, as in VS Code.
+        if Enter::is_primary(&*action) || action.partial_eq(&IndentInline) {
             let item = self.items.borrow()[self.selected.get()].clone();
             cx.defer_in(window, move |state, window, cx| {
                 insert(state, &item, window, cx);

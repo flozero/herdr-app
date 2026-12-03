@@ -170,6 +170,7 @@ impl InputBaseState<EditorMode> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let cursor = fallback_range.end;
         let mut range = fallback_range;
         let mut new_text = item.label.clone();
         if let Some(edit) = item.text_edit.as_ref() {
@@ -185,9 +186,26 @@ impl InputBaseState<EditorMode> {
                         ..self.text.position_to_offset(&edit.replace.end);
                 }
             }
+            // HERDR (B44): the menu can still show items the server computed
+            // before the last keystrokes, whose range ends before the caret.
+            // Stretch it over the word typed since, so the item replaces the
+            // whole word instead of landing before its last letters.
+            if range.start <= range.end
+                && range.end < cursor
+                && cursor <= self.text.len()
+                && self
+                    .text
+                    .slice(range.end..cursor)
+                    .to_string()
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || c == '_')
+            {
+                range.end = cursor;
+            }
         } else if let Some(insert_text) = item.insert_text.as_ref() {
+            // HERDR (B44): replace the word typed so far, as the label does,
+            // instead of inserting the whole text after it.
             new_text.clone_from(insert_text);
-            range = range.end..range.end;
         }
         self.completion_inserting = true;
         let range = self.range_to_utf16(&range);
