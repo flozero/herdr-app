@@ -595,6 +595,51 @@ pub fn install(ctx: &Ctx<'_>, module: &Object<'_>, runtime: Weak<ShellRuntime>) 
         ),
     )?;
 
+    let folding_editor = runtime.clone();
+    globals.set(
+        "__editor_set_folding",
+        Func::from(
+            move |ctx: Ctx<'_>, handle: EntityHandle, folding: bool| -> JsResult<()> {
+                refuse_mutation_in_render(&ctx, "set_folding(...)")?;
+                let state = live_editor(&ctx, &folding_editor, handle)?;
+                scope::with_current(|window, cx| {
+                    state.update(cx, |state, cx| state.set_folding(folding, window, cx));
+                })
+                .ok_or_else(|| needs_call(&ctx, "set_folding(...)"))
+            },
+        ),
+    )?;
+
+    let fold_editor = runtime.clone();
+    globals.set(
+        "__editor_toggle_fold",
+        Func::from(
+            move |ctx: Ctx<'_>, handle: EntityHandle, line: u32| -> JsResult<Option<u32>> {
+                refuse_mutation_in_render(&ctx, "toggle_fold(...)")?;
+                let state = live_editor(&ctx, &fold_editor, handle)?;
+                scope::with_current_app(|cx| {
+                    state.update(cx, |state, cx| {
+                        let line = line as usize;
+                        let innermost = |ranges: &[gpui_base::input::FoldRange]| {
+                            ranges
+                                .iter()
+                                .filter(|fold| fold.start_line <= line && line <= fold.end_line)
+                                .map(|fold| fold.start_line)
+                                .max()
+                        };
+                        if let Some(start) = innermost(state.folded_ranges()) {
+                            state.set_folded(start, false, cx);
+                            return Some(start as u32);
+                        }
+                        let start = innermost(state.fold_candidates())?;
+                        state.set_folded(start, true, cx).then_some(start as u32)
+                    })
+                })
+                .ok_or_else(|| needs_call(&ctx, "toggle_fold(...)"))
+            },
+        ),
+    )?;
+
     let read_editor = runtime.clone();
     globals.set(
         "__editor_value",
@@ -625,6 +670,244 @@ pub fn install(ctx: &Ctx<'_>, module: &Object<'_>, runtime: Weak<ShellRuntime>) 
                   handler: Handler|
                   -> JsResult<bool> {
                 subscribe(&ctx, &subscribe_editor, handle, &name, handler, "editor")
+            },
+        ),
+    )?;
+
+    let lsp_editor = runtime.clone();
+    globals.set(
+        "__editor_lsp",
+        Func::from(
+            move |ctx: Ctx<'_>,
+                  handle: EntityHandle,
+                  json: String,
+                  dispatch: Handler|
+                  -> JsResult<()> {
+                refuse_mutation_in_render(&ctx, "lsp(...)")?;
+                let options: super::editor_lsp::LspOptions = serde_json::from_str(&json)
+                    .map_err(|error| Exception::throw_type(&ctx, &format!("lsp(...): {error}")))?;
+                let trigger = options
+                    .hover_trigger()
+                    .map_err(|error| Exception::throw_type(&ctx, &format!("lsp(...): {error}")))?;
+                let state = live_editor(&ctx, &lsp_editor, handle)?;
+                let store = alive(&ctx, &lsp_editor)?;
+                let Some(overlay) = store.entities().editor_overlay(handle) else {
+                    return Err(Exception::throw_type(
+                        &ctx,
+                        "this editor state has been released",
+                    ));
+                };
+                overlay.set_selection_hover(trigger == super::editor_lsp::HoverTrigger::Selection);
+                let dispatch = std::rc::Rc::new(dispatch.0);
+                let weak_dispatch = std::rc::Rc::downgrade(&dispatch);
+                let runtime = lsp_editor.clone();
+                let observer = scope::with_current(|window, cx| {
+                    super::editor_lsp::ScriptLsp::install(
+                        &state,
+                        options,
+                        runtime,
+                        weak_dispatch,
+                        trigger,
+                        window,
+                        cx,
+                    )
+                })
+                .ok_or_else(|| needs_call(&ctx, "lsp(...)"))?;
+                let keep = gpui::Subscription::new(move || drop(dispatch));
+                let keep = match observer {
+                    Some(observer) => gpui::Subscription::join(keep, observer),
+                    None => keep,
+                };
+                store.entities().keep_editor_language(handle, keep);
+                Ok(())
+            },
+        ),
+    )?;
+
+    let diagnose_editor = runtime.clone();
+    globals.set(
+        "__editor_set_diagnostics",
+        Func::from(
+            move |ctx: Ctx<'_>, handle: EntityHandle, json: String| -> JsResult<()> {
+                refuse_mutation_in_render(&ctx, "set_diagnostics(...)")?;
+                let diagnostics: Vec<lsp_types::Diagnostic> =
+                    serde_json::from_str(&json).map_err(|error| {
+                        Exception::throw_type(&ctx, &format!("set_diagnostics(...): {error}"))
+                    })?;
+                let state = live_editor(&ctx, &diagnose_editor, handle)?;
+                scope::with_current_app(|cx| {
+                    super::editor_lsp::set_diagnostics(&state, diagnostics, cx)
+                })
+                .ok_or_else(|| needs_call(&ctx, "set_diagnostics(...)"))
+            },
+        ),
+    )?;
+
+    let edit_editor = runtime.clone();
+    globals.set(
+        "__editor_apply_edits",
+        Func::from(
+            move |ctx: Ctx<'_>, handle: EntityHandle, json: String| -> JsResult<()> {
+                refuse_mutation_in_render(&ctx, "apply_edits(...)")?;
+                let edits: Vec<lsp_types::TextEdit> =
+                    serde_json::from_str(&json).map_err(|error| {
+                        Exception::throw_type(&ctx, &format!("apply_edits(...): {error}"))
+                    })?;
+                let state = live_editor(&ctx, &edit_editor, handle)?;
+                scope::with_current(|window, cx| {
+                    super::editor_lsp::apply_edits(&state, edits, window, cx)
+                })
+                .ok_or_else(|| needs_call(&ctx, "apply_edits(...)"))
+            },
+        ),
+    )?;
+
+    let highlight_editor = runtime.clone();
+    globals.set(
+        "__editor_set_highlights",
+        Func::from(
+            move |ctx: Ctx<'_>, handle: EntityHandle, name: String, json: String| -> JsResult<()> {
+                refuse_mutation_in_render(&ctx, "set_highlights(...)")?;
+                let specs: Vec<super::editor_lsp::HighlightSpec> = serde_json::from_str(&json)
+                    .map_err(|error| {
+                        Exception::throw_type(&ctx, &format!("set_highlights(...): {error}"))
+                    })?;
+                let state = live_editor(&ctx, &highlight_editor, handle)?;
+                let store = alive(&ctx, &highlight_editor)?;
+                let existing = store.entities().editor_highlight(handle, &name);
+                scope::with_current_app(|cx| -> anyhow::Result<()> {
+                    let highlights = super::editor_lsp::highlights(&state, specs, cx)?;
+                    let mut kept = existing.is_some();
+                    let mut highlight = match existing {
+                        Some(highlight) => {
+                            highlight.ranges.set(highlights.ranges, cx);
+                            highlight
+                        }
+                        None => crate::entities::EditorHighlight {
+                            ranges: state.update(cx, |state, cx| {
+                                state.create_range_decorations_collection(highlights.ranges, cx)
+                            }),
+                            gutter: None,
+                        },
+                    };
+                    match &highlight.gutter {
+                        Some(gutter) => gutter.set(highlights.gutter, cx),
+                        // The gutter keeps its strip once it has one, so the text
+                        // doesn't move when the bars come and go.
+                        None if !highlights.gutter.is_empty() => {
+                            highlight.gutter = Some(state.update(cx, |state, cx| {
+                                // Bars beside the text, the line numbers outermost.
+                                state.set_gutter_order(
+                                    [
+                                        gpui_base::input::GutterColumn::Decorations,
+                                        gpui_base::input::GutterColumn::FoldIcons,
+                                        gpui_base::input::GutterColumn::LineNumbers,
+                                    ],
+                                    cx,
+                                );
+                                state.create_gutter_decorations_collection(highlights.gutter, cx)
+                            }));
+                            kept = false;
+                        }
+                        None => {}
+                    }
+                    if !kept {
+                        store.entities().keep_editor_highlight(handle, name, highlight);
+                    }
+                    Ok(())
+                })
+                .ok_or_else(|| needs_call(&ctx, "set_highlights(...)"))?
+                .map_err(|error| {
+                    Exception::throw_type(&ctx, &format!("set_highlights(...): {error}"))
+                })
+            },
+        ),
+    )?;
+
+    let labels_editor = runtime.clone();
+    globals.set(
+        "__editor_set_line_labels",
+        Func::from(
+            move |ctx: Ctx<'_>, handle: EntityHandle, json: String| -> JsResult<()> {
+                refuse_mutation_in_render(&ctx, "set_line_labels(...)")?;
+                let labels: Option<Vec<String>> = serde_json::from_str(&json).map_err(|error| {
+                    Exception::throw_type(&ctx, &format!("set_line_labels(...): {error}"))
+                })?;
+                let state = live_editor(&ctx, &labels_editor, handle)?;
+                scope::with_current_app(|cx| {
+                    state.update(cx, |state, cx| {
+                        state.set_line_number_labels(
+                            labels.map(|labels| labels.into_iter().map(gpui::SharedString::from).collect()),
+                            cx,
+                        )
+                    })
+                })
+                .ok_or_else(|| needs_call(&ctx, "set_line_labels(...)"))
+            },
+        ),
+    )?;
+
+    let locks_editor = runtime.clone();
+    globals.set(
+        "__editor_set_locked_lines",
+        Func::from(
+            move |ctx: Ctx<'_>, handle: EntityHandle, json: String| -> JsResult<()> {
+                refuse_mutation_in_render(&ctx, "set_locked_lines(...)")?;
+                let lines: Vec<usize> = serde_json::from_str(&json).map_err(|error| {
+                    Exception::throw_type(&ctx, &format!("set_locked_lines(...): {error}"))
+                })?;
+                let state = live_editor(&ctx, &locks_editor, handle)?;
+                scope::with_current_app(|cx| {
+                    state.update(cx, |state, cx| state.set_locked_lines(lines, cx))
+                })
+                .ok_or_else(|| needs_call(&ctx, "set_locked_lines(...)"))
+            },
+        ),
+    )?;
+
+    let first_line_editor = runtime.clone();
+    globals.set(
+        "__editor_first_visible_line",
+        Func::from(
+            move |ctx: Ctx<'_>, handle: EntityHandle| -> JsResult<Option<u32>> {
+                let state = live_editor(&ctx, &first_line_editor, handle)?;
+                scope::with_current_app(|cx| {
+                    state.read(cx).first_visible_line().map(|line| line as u32)
+                })
+                .ok_or_else(|| needs_call(&ctx, "first_visible_line()"))
+            },
+        ),
+    )?;
+
+    let scroll_top_editor = runtime.clone();
+    globals.set(
+        "__editor_scroll_top",
+        Func::from(
+            move |ctx: Ctx<'_>, handle: EntityHandle| -> JsResult<Option<f64>> {
+                let state = live_editor(&ctx, &scroll_top_editor, handle)?;
+                scope::with_current_app(|cx| {
+                    let state = state.read(cx);
+                    state.line_height().map(|_| f64::from(-state.scroll_offset().y))
+                })
+                .ok_or_else(|| needs_call(&ctx, "scroll_top()"))
+            },
+        ),
+    )?;
+
+    let set_scroll_top_editor = runtime.clone();
+    globals.set(
+        "__editor_set_scroll_top",
+        Func::from(
+            move |ctx: Ctx<'_>, handle: EntityHandle, top: f64| -> JsResult<()> {
+                refuse_mutation_in_render(&ctx, "set_scroll_top(...)")?;
+                let state = live_editor(&ctx, &set_scroll_top_editor, handle)?;
+                scope::with_current_app(|cx| {
+                    state.update(cx, |state, cx| {
+                        let x = state.scroll_offset().x;
+                        state.set_scroll_offset(gpui::point(x, gpui::px(-(top.max(0.0) as f32))), cx);
+                    })
+                })
+                .ok_or_else(|| needs_call(&ctx, "set_scroll_top(...)"))
             },
         ),
     )?;
