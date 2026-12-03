@@ -100,6 +100,22 @@ fn displayed_line_number(number: usize) -> usize {
     number.min(MAX_DISPLAYED_LINE_NUMBER)
 }
 
+/// HERDR: shape a gutter label set by `set_line_number_labels`, like the default
+/// line-number renderer shapes a number.
+fn shape_line_label(label: SharedString, style: &TextStyle, window: &Window) -> ShapedLine {
+    let run = TextRun {
+        len: label.len(),
+        font: style.font(),
+        color: style.color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window
+        .text_system()
+        .shape_line(label, style.font_size.to_pixels(window.rem_size()), &[run], None)
+}
+
 const FOLD_CHEVRON_RIGHT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>"#;
 const FOLD_CHEVRON_DOWN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>"#;
 
@@ -4185,13 +4201,21 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                     &other_line_style
                 };
 
-                let line_no = self.line_number_renderer.shape_line_number(
-                    displayed_line_number(buffer_line + 1),
-                    is_active,
-                    number_style,
-                    window,
-                    cx,
-                );
+                // HERDR: a label set by `set_line_number_labels` replaces the number.
+                let line_no = match state.line_number_labels.as_ref() {
+                    Some(labels) => shape_line_label(
+                        labels.get(buffer_line).cloned().unwrap_or_default(),
+                        number_style,
+                        window,
+                    ),
+                    None => self.line_number_renderer.shape_line_number(
+                        displayed_line_number(buffer_line + 1),
+                        is_active,
+                        number_style,
+                        window,
+                        cx,
+                    ),
+                };
                 line_numbers.push((line_no, line.wrapped_lines.len()));
             }
             Some(line_numbers)
@@ -4313,6 +4337,12 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             state.update_scroll_offset_parts(cursor_scroll_offset.x, final_scroll_y_f64, cx);
             state.deferred_scroll_offset = None;
             state.deferred_scroll_y_f64 = None;
+            // HERDR: tell the host the editor scrolled, once per new offset.
+            let scroll_y = state.scroll_handle.offset().y;
+            if state.drawn_scroll_y != Some(scroll_y) {
+                state.drawn_scroll_y = Some(scroll_y);
+                cx.emit(crate::input::InputEvent::Scroll);
+            }
 
             // Layout consumers need changed geometry, not another notification
             // for every paint of an unchanged input.

@@ -57,6 +57,14 @@ pub(crate) const MAX_LIVE_ENTITIES: usize = 10_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct EntityLimitError;
 
+/// A script editor's named highlight set: the collection drawn over the text,
+/// and the gutter bars, created the first time the set has one.
+#[derive(Clone)]
+pub(crate) struct EditorHighlight {
+    pub(crate) ranges: gpui_base::input::RangeDecorationCollection,
+    pub(crate) gutter: Option<gpui_base::input::GutterDecorationCollection>,
+}
+
 /// What a handle points at. One variant per entity type the script can create.
 enum Record {
     /// A retained script view. Its entity owns the child snapshot lifecycle;
@@ -94,6 +102,9 @@ enum Record {
         font_size: Option<f32>,
         application: Option<Rc<ApplicationGeneration>>,
         subscriptions: Vec<Subscription>,
+        language: Option<Subscription>,
+        overlay: Rc<crate::editor_overlay::EditorOverlay>,
+        highlights: HashMap<String, EditorHighlight>,
     },
     /// A calendar's month, view and selected date.
     ///
@@ -193,6 +204,8 @@ pub(crate) struct EditorOptions {
     pub line_numbers: bool,
     pub folding: bool,
     pub readonly: bool,
+    /// False leaves undo and redo to the script: the keys reach its handlers.
+    pub history: bool,
     pub soft_wrap: bool,
     /// Columns per tab and spaces per indent; checked before it reaches the state.
     pub tab_size: f64,
@@ -210,6 +223,7 @@ impl Default for EditorOptions {
             line_numbers: true,
             folding: true,
             readonly: false,
+            history: true,
             soft_wrap: false,
             tab_size: TabSize::default().tab_size as f64,
             hard_tabs: TabSize::default().hard_tabs,
@@ -481,8 +495,10 @@ impl EntityStore {
                 .line_number(options.line_numbers)
                 .folding(options.folding)
                 .soft_wrap(options.soft_wrap)
-                .tab_size(tab);
+                .tab_size(tab)
+                .searchable(false);
             state.set_readonly(options.readonly, cx);
+            state.set_history(options.history);
             state.set_editor_style(style);
             state.set_highlighter_factory(
                 Rc::new(|language| {
@@ -495,13 +511,68 @@ impl EntityStore {
             state
         });
         state.update(cx, |state, cx| state.set_value(options.value, window, cx));
+        let overlay = Rc::new(crate::editor_overlay::EditorOverlay::default());
+        overlay.install(&state, cx);
         self.push(Record::Editor {
             state,
             font_family: options.font_family,
             font_size: options.font_size,
             application,
             subscriptions: Vec::new(),
+            language: None,
+            overlay,
+            highlights: HashMap::new(),
         })
+    }
+
+    pub(crate) fn editor_highlight(
+        &self,
+        handle: EntityHandle,
+        name: &str,
+    ) -> Option<EditorHighlight> {
+        match self.record(handle) {
+            Some(Record::Editor { highlights, .. }) => highlights.get(name).cloned(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn keep_editor_highlight(
+        &mut self,
+        handle: EntityHandle,
+        name: String,
+        highlight: EditorHighlight,
+    ) -> bool {
+        match self.record_mut(handle) {
+            Some(Record::Editor { highlights, .. }) => {
+                highlights.insert(name, highlight);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn keep_editor_language(
+        &mut self,
+        handle: EntityHandle,
+        keep: Subscription,
+    ) -> bool {
+        match self.record_mut(handle) {
+            Some(Record::Editor { language, .. }) => {
+                *language = Some(keep);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn editor_overlay(
+        &self,
+        handle: EntityHandle,
+    ) -> Option<Rc<crate::editor_overlay::EditorOverlay>> {
+        match self.record(handle) {
+            Some(Record::Editor { overlay, .. }) => Some(overlay.clone()),
+            _ => None,
+        }
     }
 
     // HERDR: never resolve an editor as an input or textarea.
@@ -1220,6 +1291,19 @@ impl EntityStore {
             })
     }
 
+    #[cfg(test)]
+    pub(crate) fn first_editor_highlight(
+        &self,
+        name: &str,
+    ) -> Option<EditorHighlight> {
+        self.records
+            .values()
+            .find_map(|stored| match &stored.record {
+                Record::Editor { highlights, .. } => highlights.get(name).cloned(),
+                _ => None,
+            })
+    }
+
     // HERDR: test the native editing/readonly behavior behind script handles.
     #[cfg(test)]
     pub(crate) fn first_editor(&self) -> Option<Entity<EditorState>> {
@@ -1326,6 +1410,8 @@ pub enum InputEventName {
     Blur,
     /// A paste with no text on the clipboard (an image): the script reads it.
     PasteOther,
+    /// The editor scrolled vertically.
+    Scroll,
 }
 
 impl InputEventName {
@@ -1336,11 +1422,12 @@ impl InputEventName {
             "focus" => Some(Self::Focus),
             "blur" => Some(Self::Blur),
             "paste_other" => Some(Self::PasteOther),
+            "scroll" => Some(Self::Scroll),
             _ => None,
         }
     }
 
-    pub const NAMES: &'static [&'static str] = &["change", "submit", "focus", "blur", "paste_other"];
+    pub const NAMES: &'static [&'static str] = &["change", "submit", "focus", "blur", "paste_other", "scroll"];
 
     fn matches(self, event: &InputEvent) -> bool {
         matches!(
@@ -1350,6 +1437,7 @@ impl InputEventName {
                 | (Self::Focus, InputEvent::Focus)
                 | (Self::Blur, InputEvent::Blur)
                 | (Self::PasteOther, InputEvent::PasteWithoutText)
+                | (Self::Scroll, InputEvent::Scroll)
         )
     }
 }
