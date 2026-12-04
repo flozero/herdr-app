@@ -16,7 +16,7 @@ use gpui_base::{
         MoveUp,
     },
 };
-use lsp_types::{CompletionItem, Hover, HoverContents, MarkedString};
+use lsp_types::{CompletionItem, Documentation, Hover, HoverContents, MarkedString};
 
 use crate::entities::EntityHandle;
 
@@ -25,6 +25,34 @@ const MAX_COMPLETIONS: usize = 200;
 const EDGE: gpui::Pixels = px(8.);
 const HOVER_ROOM: gpui::Pixels = px(160.);
 const HOVER_HEIGHT: gpui::Pixels = px(360.);
+const RECENT_COMPLETIONS: usize = 100;
+
+thread_local! {
+    /// Labels accepted lately, newest last: they rank first among equal matches,
+    /// as VS Code's "recently used" selection does.
+    static RECENT: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+fn remember(label: &str) {
+    RECENT.with_borrow_mut(|recent| {
+        recent.retain(|seen| seen != label);
+        recent.push(label.to_owned());
+        if recent.len() > RECENT_COMPLETIONS {
+            recent.remove(0);
+        }
+    });
+}
+
+/// 0 for the latest accepted label, then older ones; `usize::MAX` when never accepted.
+fn recency(label: &str) -> usize {
+    RECENT.with_borrow(|recent| {
+        recent
+            .iter()
+            .rev()
+            .position(|seen| seen == label)
+            .unwrap_or(usize::MAX)
+    })
+}
 
 #[derive(Default)]
 pub(crate) struct EditorOverlay {
@@ -122,39 +150,79 @@ fn insert(
         .trigger_start_offset
         .unwrap_or(end)
         .min(end);
+    remember(&item.label);
     state.insert_completion(item, start..end, window, cx);
     state.dismiss_completion_overlay(cx);
 }
 
+/// HERDR: ranked as editors do. How well the typed text matches comes first:
+/// the same case as typed, then any case, then the start of a word inside it
+/// (`snake_case`, `camelCase`), then scattered letters. Among equal matches the
+/// items accepted lately come first, then the server's own order (its
+/// `sortText`, where rust-analyzer puts what fits the expected type), then the
+/// shorter label. A `preselect` item the server points at leads when nothing is
+/// typed.
 fn filtered(items: &[CompletionItem], query: &str) -> Vec<CompletionItem> {
-    let query = query.to_lowercase();
-    let mut ranked: Vec<(u8, &CompletionItem)> = items
+    let mut ranked: Vec<(u8, usize, &CompletionItem)> = items
         .iter()
         .filter_map(|item| {
-            let text = item
-                .filter_text
-                .as_deref()
-                .unwrap_or(&item.label)
-                .to_lowercase();
-            if text.starts_with(&query) {
-                Some((0, item))
-            } else if is_subsequence(&query, &text) {
-                Some((1, item))
+            let text = item.filter_text.as_deref().unwrap_or(&item.label);
+            let tier = match_tier(query, text)?;
+            let tier = if query.is_empty() && item.preselect == Some(true) {
+                0
             } else {
-                None
-            }
+                tier
+            };
+            Some((tier, recency(&item.label), item))
         })
         .collect();
-    ranked.sort_by(|(a_rank, a), (b_rank, b)| {
-        a_rank
-            .cmp(b_rank)
+    ranked.sort_by(|(a_tier, a_recent, a), (b_tier, b_recent, b)| {
+        a_tier
+            .cmp(b_tier)
+            .then_with(|| a_recent.cmp(b_recent))
             .then_with(|| sort_key(a).cmp(sort_key(b)))
+            .then_with(|| a.label.len().cmp(&b.label.len()))
     });
     ranked
         .into_iter()
         .take(MAX_COMPLETIONS)
-        .map(|(_, item)| item.clone())
+        .map(|(_, _, item)| item.clone())
         .collect()
+}
+
+fn match_tier(query: &str, text: &str) -> Option<u8> {
+    if query.is_empty() {
+        return Some(1);
+    }
+    if text.starts_with(query) {
+        return Some(0);
+    }
+    let lower_query = query.to_lowercase();
+    let lower_text = text.to_lowercase();
+    if lower_text.starts_with(&lower_query) {
+        return Some(1);
+    }
+    if word_starts(text).any(|at| text[at..].to_lowercase().starts_with(&lower_query)) {
+        return Some(2);
+    }
+    is_subsequence(&lower_query, &lower_text).then_some(3)
+}
+
+/// Byte offsets where a word starts inside an identifier: after `_`, `:`, `.`
+/// or `-`, and at an upper-case letter after a lower-case one.
+fn word_starts(text: &str) -> impl Iterator<Item = usize> + '_ {
+    let mut previous: Option<char> = None;
+    text.char_indices().filter_map(move |(at, ch)| {
+        let start = match previous {
+            None => false,
+            Some(before) => {
+                (matches!(before, '_' | ':' | '.' | '-') && ch.is_alphanumeric())
+                    || (before.is_lowercase() && ch.is_uppercase())
+            }
+        };
+        previous = Some(ch);
+        start.then_some(at)
+    })
 }
 
 fn sort_key(item: &CompletionItem) -> &str {
@@ -176,6 +244,25 @@ fn markdown_of(hover: &Hover) -> String {
         HoverContents::Array(parts) => parts.iter().map(marked).collect::<Vec<_>>().join("\n\n"),
         HoverContents::Markup(markup) => markup.value.clone(),
     }
+}
+
+/// What the selected completion is: its signature, then its documentation.
+fn completion_doc(item: &CompletionItem) -> Option<String> {
+    let detail = item
+        .detail
+        .as_deref()
+        .filter(|detail| !detail.trim().is_empty())
+        .map(|detail| format!("```\n{detail}\n```"));
+    let documentation = item
+        .documentation
+        .as_ref()
+        .map(|documentation| match documentation {
+            Documentation::String(text) => text.clone(),
+            Documentation::MarkupContent(markup) => markup.value.clone(),
+        })
+        .filter(|text| !text.trim().is_empty());
+    let parts: Vec<String> = detail.into_iter().chain(documentation).collect();
+    (!parts.is_empty()).then(|| parts.join("\n\n"))
 }
 
 fn severity_color(severity: DiagnosticSeverity, error: Hsla) -> Hsla {
@@ -276,20 +363,45 @@ fn completion_menu(
                 .into_any_element()
         })
         .collect::<Vec<_>>();
+    let doc = items.get(overlay.selected.get()).and_then(completion_doc);
     let menu = surface(cx)
         .id(("gpui-shell-editor-completions", handle))
         .debug_selector(|| "editor-completions".into())
+        .flex_none()
         .w(px(420.))
         .p(px(4.))
         .flex()
         .flex_col()
         .children(rows);
+    // HERDR: the selected item's signature and documentation, beside the menu
+    // and level with its top, as the hover shows them.
+    let doc = doc.map(|text| {
+        surface(cx)
+            .id(("gpui-shell-editor-completion-doc", handle))
+            .debug_selector(|| "editor-completion-doc".into())
+            .flex_none()
+            .w(px(420.))
+            .max_h(HOVER_HEIGHT)
+            .overflow_y_scroll()
+            .p(px(8.))
+            .child(TextView::markdown(
+                ("gpui-shell-editor-completion-doc-text", handle),
+                text,
+            ))
+    });
     Some(
         deferred(
             anchored()
                 .position(point(caret.left(), caret.bottom()))
                 .snap_to_window_with_margin(px(8.))
-                .child(menu),
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(px(4.))
+                        .child(menu)
+                        .children(doc),
+                ),
         )
         .with_priority(1)
         .into_any_element(),
@@ -403,4 +515,53 @@ fn hover_popover(
         .with_priority(1)
         .into_any_element(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(label: &str, sort: &str) -> CompletionItem {
+        CompletionItem {
+            label: label.into(),
+            sort_text: Some(sort.into()),
+            ..Default::default()
+        }
+    }
+
+    fn labels(items: &[CompletionItem], query: &str) -> Vec<String> {
+        filtered(items, query)
+            .into_iter()
+            .map(|item| item.label)
+            .collect()
+    }
+
+    #[test]
+    fn completions_rank_by_match_then_recent_use_then_the_server() {
+        let items = [
+            item("to_string", "2"),
+            item("into_iter", "1"),
+            item("ToOwned", "0"),
+            item("to_owned", "3"),
+            item("trim_start", "4"),
+            item("as_str", "5"),
+        ];
+        // Same case first, then any case, then a word start, then scattered letters.
+        assert_eq!(
+            labels(&items, "to"),
+            ["to_string", "to_owned", "ToOwned", "into_iter"]
+        );
+        assert_eq!(labels(&items, "st"), ["to_string", "trim_start", "as_str"]);
+        // A label just accepted leads its tier.
+        remember("to_owned");
+        assert_eq!(
+            labels(&items, "to"),
+            ["to_owned", "to_string", "ToOwned", "into_iter"]
+        );
+        // Nothing typed: the server's order, after the recent one.
+        assert_eq!(
+            labels(&items, "")[..3],
+            ["to_owned", "ToOwned", "into_iter"]
+        );
+    }
 }
