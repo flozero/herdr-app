@@ -7354,6 +7354,9 @@ globalThis.__gpui = (() => {
               definition: options.definition,
               show_document: options.show_document,
               semantic_tokens: options.semantic_tokens,
+              resolve_completion: options.resolve_completion,
+              code_actions: options.code_actions,
+              perform_code_action: options.perform_code_action,
             };
             for (const [kind, handler] of Object.entries(handlers)) {
               if (handler !== undefined && typeof handler !== "function") {
@@ -7370,6 +7373,8 @@ globalThis.__gpui = (() => {
               show_document: provided("show_document"),
               semantic_tokens: provided("semantic_tokens"),
               semantic_legend: (options.semantic_legend ?? []).map(String),
+              resolve_completion: provided("resolve_completion"),
+              code_actions: provided("code_actions") && provided("perform_code_action"),
               hover_trigger: options.hover_trigger === undefined || options.hover_trigger === null ? null : String(options.hover_trigger),
             };
             __editor_lsp(handle, JSON.stringify(settings), (kind, request, settle, cx) => {

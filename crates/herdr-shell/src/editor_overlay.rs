@@ -4,19 +4,20 @@ use std::{
     rc::Rc,
 };
 
+use anyhow::Result;
 use gpui::{
     Action, AnyElement, App, Context, Entity, Hsla, InteractiveElement as _, IntoElement as _,
-    MouseButton, ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window,
-    anchored, deferred, div, point, prelude::FluentBuilder as _, px,
+    MouseButton, ParentElement as _, Pixels, ScrollHandle, StatefulInteractiveElement as _,
+    Styled as _, Task, Window, anchored, deferred, div, point, prelude::FluentBuilder as _, px,
 };
 use gpui_base::{
     TextView,
     input::{
-        DiagnosticSeverity, EditorState, Enter, Escape, IndentInline, InputOverlayKind, MoveDown,
-        MoveUp,
+        CodeActionItem, DiagnosticSeverity, EditorState, Enter, Escape, IndentInline,
+        InputOverlayKind, MoveDown, MoveUp, RopeExt as _,
     },
 };
-use lsp_types::{CompletionItem, Documentation, Hover, HoverContents, MarkedString};
+use lsp_types::{CompletionItem, Documentation, Hover, HoverContents, MarkedString, TextEdit};
 
 use crate::entities::EntityHandle;
 
@@ -26,6 +27,13 @@ const EDGE: gpui::Pixels = px(8.);
 const HOVER_ROOM: gpui::Pixels = px(160.);
 const HOVER_HEIGHT: gpui::Pixels = px(360.);
 const RECENT_COMPLETIONS: usize = 100;
+/// One `ctrl-shift-↑`/`↓` scrolls a popup by about three lines, as a wheel notch does.
+const POPUP_STEP: Pixels = px(60.);
+
+/// Resolves an accepted completion item (`completionItem/resolve`), for the
+/// `additionalTextEdits` a server only fills in then, such as an import.
+pub(crate) type CompletionResolver =
+    Rc<dyn Fn(&CompletionItem, &mut Window, &mut App) -> Task<Result<Option<CompletionItem>>>>;
 
 thread_local! {
     /// Labels accepted lately, newest last: they rank first among equal matches,
@@ -61,6 +69,15 @@ pub(crate) struct EditorOverlay {
     selected: Cell<usize>,
     top: Cell<usize>,
     selection_hover: Cell<bool>,
+    resolver: RefCell<Option<CompletionResolver>>,
+    actions: RefCell<Vec<CodeActionItem>>,
+    actions_shown: Cell<Option<u64>>,
+    action_selected: Cell<usize>,
+    /// The hover's or the completion documentation's scroll, and whether one
+    /// of them is on screen for `ctrl-shift-↑`/`↓` to move.
+    popup_scroll: ScrollHandle,
+    popup_shown: Cell<bool>,
+    popup_key: RefCell<String>,
 }
 
 impl EditorOverlay {
@@ -73,6 +90,71 @@ impl EditorOverlay {
         });
     }
 
+    pub(crate) fn set_resolver(&self, resolver: Option<CompletionResolver>) {
+        *self.resolver.borrow_mut() = resolver;
+    }
+
+    /// A popup is drawn this frame; another one than last time starts at its top.
+    fn show_popup(&self, key: String) {
+        self.popup_shown.set(true);
+        if *self.popup_key.borrow() != key {
+            self.popup_scroll.set_offset(point(px(0.), px(0.)));
+            *self.popup_key.borrow_mut() = key;
+        }
+    }
+
+    /// Scrolls the hover or the completion documentation, if one is shown.
+    pub(crate) fn scroll_popup(&self, down: bool) -> bool {
+        if !self.popup_shown.get() {
+            return false;
+        }
+        let offset = self.popup_scroll.offset();
+        let max = self.popup_scroll.max_offset().y;
+        let y = if down {
+            offset.y - POPUP_STEP
+        } else {
+            offset.y + POPUP_STEP
+        };
+        self.popup_scroll
+            .set_offset(point(offset.x, y.min(px(0.)).max(-max)));
+        true
+    }
+
+    fn handle_code_action(
+        &self,
+        action: Box<dyn Action>,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) -> bool {
+        let count = self.actions.borrow().len();
+        if count == 0 {
+            return false;
+        }
+        if action.as_any().is::<MoveUp>() {
+            self.action_selected
+                .set((self.action_selected.get() + count - 1) % count);
+            cx.notify();
+            return true;
+        }
+        if action.as_any().is::<MoveDown>() {
+            self.action_selected
+                .set((self.action_selected.get() + 1) % count);
+            cx.notify();
+            return true;
+        }
+        if action.partial_eq(&Escape) {
+            return true;
+        }
+        if Enter::is_primary(&*action) || action.partial_eq(&IndentInline) {
+            let item = self.actions.borrow()[self.action_selected.get()].clone();
+            cx.defer_in(window, move |state, window, cx| {
+                perform(state, &item, window, cx);
+            });
+            return true;
+        }
+        false
+    }
+
     fn handle(
         &self,
         kind: InputOverlayKind,
@@ -80,6 +162,9 @@ impl EditorOverlay {
         window: &mut Window,
         cx: &mut Context<EditorState>,
     ) -> bool {
+        if kind == InputOverlayKind::CodeAction {
+            return self.handle_code_action(action, window, cx);
+        }
         let count = self.items.borrow().len();
         if kind != InputOverlayKind::Completion || count == 0 {
             return false;
@@ -100,8 +185,9 @@ impl EditorOverlay {
         // HERDR: Tab accepts the item too, as in VS Code.
         if Enter::is_primary(&*action) || action.partial_eq(&IndentInline) {
             let item = self.items.borrow()[self.selected.get()].clone();
+            let resolver = self.resolver.borrow().clone();
             cx.defer_in(window, move |state, window, cx| {
-                insert(state, &item, window, cx);
+                insert(state, &item, resolver, window, cx);
             });
             return true;
         }
@@ -141,6 +227,7 @@ impl EditorOverlay {
 fn insert(
     state: &mut EditorState,
     item: &CompletionItem,
+    resolver: Option<CompletionResolver>,
     window: &mut Window,
     cx: &mut Context<EditorState>,
 ) {
@@ -153,6 +240,73 @@ fn insert(
     remember(&item.label);
     state.insert_completion(item, start..end, window, cx);
     state.dismiss_completion_overlay(cx);
+    // HERDR: the edits that come with the item, such as the `use` it needs.
+    // A server that fills them in only on resolve is asked once it is accepted.
+    match item
+        .additional_text_edits
+        .as_ref()
+        .filter(|edits| !edits.is_empty())
+    {
+        Some(edits) => apply_additional(state, edits, window, cx),
+        None => {
+            if let Some(resolve) = resolver {
+                let task = resolve(item, window, cx);
+                cx.spawn_in(window, async move |state, cx| {
+                    let Ok(Some(resolved)) = task.await else {
+                        return;
+                    };
+                    if let Some(edits) = resolved
+                        .additional_text_edits
+                        .filter(|edits| !edits.is_empty())
+                    {
+                        state
+                            .update_in(cx, |state, window, cx| {
+                                apply_additional(state, &edits, window, cx)
+                            })
+                            .ok();
+                    }
+                })
+                .detach();
+            }
+        }
+    }
+}
+
+/// Applies edits away from the caret (an import at the top), the caret staying
+/// on the text it was on.
+fn apply_additional(
+    state: &mut EditorState,
+    edits: &[TextEdit],
+    window: &mut Window,
+    cx: &mut Context<EditorState>,
+) {
+    let cursor = state.cursor();
+    let mut edits = edits.to_vec();
+    edits.sort_by(|a, b| {
+        (b.range.start.line, b.range.start.character)
+            .cmp(&(a.range.start.line, a.range.start.character))
+    });
+    let mut shift = 0isize;
+    for edit in &edits {
+        let start = state.text().position_to_offset(&edit.range.start);
+        let end = state.text().position_to_offset(&edit.range.end);
+        if end <= cursor {
+            shift += edit.new_text.len() as isize - (end - start) as isize;
+        }
+    }
+    state.apply_lsp_edits(&edits, window, cx);
+    let at = (cursor as isize + shift).max(0) as usize;
+    state.set_selected_range(at..at, cx);
+}
+
+fn perform(
+    state: &mut EditorState,
+    item: &CodeActionItem,
+    window: &mut Window,
+    cx: &mut Context<EditorState>,
+) {
+    state.perform_code_action(item, window, cx);
+    state.dismiss_code_action_overlay(cx);
 }
 
 /// HERDR: ranked as editors do. How well the typed text matches comes first:
@@ -281,7 +435,11 @@ pub(crate) fn overlays(
     cx: &App,
 ) -> Vec<AnyElement> {
     let mut elements = Vec::new();
+    overlay.popup_shown.set(false);
     if let Some(menu) = completion_menu(handle, state, overlay, cx) {
+        elements.push(menu);
+    }
+    if let Some(menu) = code_action_menu(handle, state, overlay, cx) {
         elements.push(menu);
     }
     if let Some(popover) = hover_popover(handle, state, overlay, cx) {
@@ -330,6 +488,7 @@ fn completion_menu(
         .map(|(index, item)| {
             let chosen = item.clone();
             let target = state.clone();
+            let resolver = overlay.resolver.borrow().clone();
             let selected = index == overlay.selected.get();
             div()
                 .id(("gpui-shell-editor-completion", index))
@@ -342,7 +501,9 @@ fn completion_menu(
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     cx.stop_propagation();
-                    target.update(cx, |state, cx| insert(state, &chosen, window, cx));
+                    target.update(cx, |state, cx| {
+                        insert(state, &chosen, resolver.clone(), window, cx)
+                    });
                 })
                 .child(
                     div()
@@ -364,6 +525,13 @@ fn completion_menu(
         })
         .collect::<Vec<_>>();
     let doc = items.get(overlay.selected.get()).and_then(completion_doc);
+    if doc.is_some() {
+        overlay.show_popup(format!(
+            "completion:{}:{}",
+            menu.revision(),
+            overlay.selected.get()
+        ));
+    }
     let menu = surface(cx)
         .id(("gpui-shell-editor-completions", handle))
         .debug_selector(|| "editor-completions".into())
@@ -383,6 +551,7 @@ fn completion_menu(
             .w(px(420.))
             .max_h(HOVER_HEIGHT)
             .overflow_y_scroll()
+            .track_scroll(&overlay.popup_scroll)
             .p(px(8.))
             .child(TextView::markdown(
                 ("gpui-shell-editor-completion-doc-text", handle),
@@ -402,6 +571,75 @@ fn completion_menu(
                         .child(menu)
                         .children(doc),
                 ),
+        )
+        .with_priority(1)
+        .into_any_element(),
+    )
+}
+
+fn code_action_menu(
+    handle: EntityHandle,
+    state: &Entity<EditorState>,
+    overlay: &Rc<EditorOverlay>,
+    cx: &App,
+) -> Option<AnyElement> {
+    let editor = state.read(cx);
+    let menu = editor.code_action_menu_state();
+    if !menu.open || menu.items.is_empty() {
+        overlay.actions.borrow_mut().clear();
+        overlay.actions_shown.set(None);
+        return None;
+    }
+    if overlay.actions_shown.get() != Some(menu.revision()) {
+        *overlay.actions.borrow_mut() = menu.items.clone();
+        overlay.actions_shown.set(Some(menu.revision()));
+        overlay.action_selected.set(0);
+    }
+    let cursor = editor.cursor();
+    let caret = editor.range_to_bounds(&(cursor..cursor))?;
+    let colors = gpui_base::Theme::global(cx).tokens.colors;
+    let rows = overlay
+        .actions
+        .borrow()
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let chosen = item.clone();
+            let target = state.clone();
+            div()
+                .id(("gpui-shell-editor-code-action", index))
+                .px(px(8.))
+                .py(px(2.))
+                .rounded(px(4.))
+                .truncate()
+                .when(index == overlay.action_selected.get(), |row| {
+                    row.bg(colors.selection)
+                })
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    target.update(cx, |state, cx| perform(state, &chosen, window, cx));
+                })
+                .child(item.action.title.clone())
+                .into_any_element()
+        })
+        .collect::<Vec<_>>();
+    let menu = surface(cx)
+        .id(("gpui-shell-editor-code-actions", handle))
+        .debug_selector(|| "editor-code-actions".into())
+        .max_w(px(560.))
+        .max_h(HOVER_HEIGHT)
+        .overflow_y_scroll()
+        .p(px(4.))
+        .flex()
+        .flex_col()
+        .children(rows);
+    Some(
+        deferred(
+            anchored()
+                .position(point(caret.left(), caret.bottom()))
+                .snap_to_window_with_margin(EDGE)
+                .child(menu),
         )
         .with_priority(1)
         .into_any_element(),
@@ -434,6 +672,7 @@ fn hover_popover(
         .map(|hover| hover.symbol_range.clone())
         .or_else(|| diagnostic.as_ref().map(|entry| entry.range.clone()))?;
     let bounds = editor.range_to_bounds(&range)?;
+    overlay.show_popup(format!("hover:{:?}", range));
     let room_above = bounds.top() - EDGE;
     let above = room_above >= HOVER_ROOM;
     let colors = gpui_base::Theme::global(cx).tokens.colors;
@@ -447,6 +686,7 @@ fn hover_popover(
             HOVER_HEIGHT
         })
         .overflow_y_scroll()
+        .track_scroll(&overlay.popup_scroll)
         .p(px(8.))
         .flex()
         .flex_col()

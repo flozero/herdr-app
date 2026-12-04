@@ -708,6 +708,7 @@ pub fn install(ctx: &Ctx<'_>, module: &Object<'_>, runtime: Weak<ShellRuntime>) 
                         runtime,
                         weak_dispatch,
                         trigger,
+                        &overlay,
                         window,
                         cx,
                     )

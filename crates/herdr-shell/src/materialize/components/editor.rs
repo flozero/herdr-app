@@ -54,11 +54,32 @@ pub(in crate::materialize) fn editor(
     frame.extend(children);
     let frame = with_hover(frame, &states);
     let frame = with_active_and_focus(frame, &states);
-    let overlays = runtime
-        .entities()
-        .editor_overlay(handle)
-        .map(|overlay| crate::editor_overlay::overlays(handle, &state, &overlay, cx))
+    let overlay = runtime.entities().editor_overlay(handle);
+    let overlays = overlay
+        .as_ref()
+        .map(|overlay| crate::editor_overlay::overlays(handle, &state, overlay, cx))
         .unwrap_or_default();
+    // HERDR: ctrl-shift-up/down scroll the hover or the completion
+    // documentation, as the wheel does over it.
+    let frame = match overlay {
+        Some(overlay) => frame.on_key_down(move |event, window, cx| {
+            let keystroke = &event.keystroke;
+            let modifiers = &keystroke.modifiers;
+            if !(modifiers.control && modifiers.shift && !modifiers.alt && !modifiers.platform) {
+                return;
+            }
+            let down = match keystroke.key.as_str() {
+                "down" => true,
+                "up" => false,
+                _ => return,
+            };
+            if overlay.scroll_popup(down) {
+                cx.stop_propagation();
+                window.refresh();
+            }
+        }),
+        None => frame,
+    };
     frame
         .child(Editor::new(&state))
         .children(overlays)

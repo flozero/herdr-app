@@ -7,13 +7,13 @@ use std::{
 use anyhow::{Result, anyhow};
 use gpui::{App, Entity, Subscription, Task, WeakEntity, Window};
 use gpui_base::input::{
-    CompletionProvider, DefinitionProvider, DocumentRangeSemanticTokensProvider, EditorState,
-    HoverProvider, Rope, RopeExt,
+    CodeActionProvider, CompletionProvider, DefinitionProvider,
+    DocumentRangeSemanticTokensProvider, EditorState, HoverProvider, Rope, RopeExt,
 };
 use lsp_types::{
-    CompletionContext, CompletionResponse, CompletionTriggerKind, GotoDefinitionResponse, Hover,
-    Location, LocationLink, SemanticTokenType, SemanticTokens, SemanticTokensLegend,
-    ShowDocumentParams, TextEdit,
+    CodeAction, CompletionContext, CompletionItem, CompletionResponse, CompletionTriggerKind,
+    GotoDefinitionResponse, Hover, Location, LocationLink, SemanticTokenType, SemanticTokens,
+    SemanticTokensLegend, ShowDocumentParams, TextEdit,
 };
 use rquickjs::{Function, Persistent, Value};
 
@@ -37,6 +37,12 @@ pub(super) struct LspOptions {
     /// each token type index by an editor highlight name ("" for none).
     semantic_tokens: bool,
     semantic_legend: Vec<String>,
+    /// HERDR: the script answers `completionItem/resolve` (an accepted item's
+    /// `additionalTextEdits`, such as the import it needs).
+    resolve_completion: bool,
+    /// HERDR: the script lists code actions (`ctrl-.`) and performs the one
+    /// picked.
+    code_actions: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -204,6 +210,7 @@ impl ScriptLsp {
         runtime: Weak<ShellRuntime>,
         dispatch: Weak<Persistent<Function<'static>>>,
         trigger: HoverTrigger,
+        overlay: &Rc<crate::editor_overlay::EditorOverlay>,
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Subscription> {
@@ -231,8 +238,33 @@ impl ScriptLsp {
                 });
             handler
         });
+        overlay.set_resolver(options.resolve_completion.then(|| {
+            let lsp = Rc::downgrade(&lsp);
+            let resolver: crate::editor_overlay::CompletionResolver = Rc::new(
+                move |item: &CompletionItem, window: &mut Window, cx: &mut App| {
+                    let Some(lsp) = lsp.upgrade() else {
+                        return Task::ready(Ok(None));
+                    };
+                    let request = serde_json::to_value(item).unwrap_or_default();
+                    let answer = lsp.request("resolve_completion", request, window, cx);
+                    cx.foreground_executor().spawn(async move {
+                        let value = answer.await?;
+                        if value.is_null() {
+                            return Ok(None);
+                        }
+                        Ok(Some(serde_json::from_value(value)?))
+                    })
+                },
+            );
+            resolver
+        }));
         state.update(cx, |state, cx| {
             let providers = state.lsp_mut();
+            providers.code_action_providers = if options.code_actions {
+                vec![lsp.clone() as Rc<dyn CodeActionProvider>]
+            } else {
+                vec![]
+            };
             providers.completion_provider = options
                 .completion
                 .then(|| lsp.clone() as Rc<dyn CompletionProvider>);
@@ -435,6 +467,51 @@ impl DocumentRangeSemanticTokensProvider for ScriptLsp {
             let tokens: Option<SemanticTokens> = decode(answer.await?)?;
             Ok(tokens.unwrap_or_default())
         })
+    }
+}
+
+impl CodeActionProvider for ScriptLsp {
+    fn id(&self) -> gpui::SharedString {
+        "script".into()
+    }
+
+    fn code_actions(
+        &self,
+        state: Entity<EditorState>,
+        range: Range<usize>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Vec<CodeAction>>> {
+        let Some(lsp) = self.rc() else {
+            return Task::ready(Ok(vec![]));
+        };
+        let text = state.read(cx).text().clone();
+        let request = serde_json::json!({
+            "range": {
+                "start": text.offset_to_position(range.start),
+                "end": text.offset_to_position(range.end),
+            },
+        });
+        let answer = lsp.request("code_actions", request, window, cx);
+        cx.foreground_executor().spawn(async move {
+            let actions: Option<Vec<CodeAction>> = decode(answer.await?)?;
+            Ok(actions.unwrap_or_default())
+        })
+    }
+
+    fn perform_code_action(
+        &self,
+        _state: Entity<EditorState>,
+        action: CodeAction,
+        _push_to_history: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<()>> {
+        if let Some(lsp) = self.rc() {
+            let request = serde_json::to_value(&action).unwrap_or_default();
+            lsp.send("perform_code_action", request, None, window, cx);
+        }
+        Task::ready(Ok(()))
     }
 }
 

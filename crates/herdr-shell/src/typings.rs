@@ -3306,6 +3306,12 @@ const BASE: &str = r#"  /** A row. */
     semantic_tokens?: (request: {}, cx: Context) => unknown;
     /** The editor highlight name of each token type index ("type", "function", …; "" leaves it uncoloured). */
     semantic_legend?: string[];
+    /** An accepted completion item, resolved as `completionItem/resolve` answers: its `additionalTextEdits` (an import) are applied, the caret kept. */
+    resolve_completion?: (item: unknown, cx: Context) => unknown;
+    /** The code actions (`CodeAction` objects, not bare commands) for `range`, listed by `ctrl-.`. Needs `perform_code_action`. */
+    code_actions?: (request: { range: { start: { line: number; character: number }; end: { line: number; character: number } } }, cx: Context) => unknown;
+    /** The code action picked in that menu: the script applies its edit or runs its command. */
+    perform_code_action?: (action: unknown, cx: Context) => void;
   }
 
   // HERDR: built-in source editing and read-only code viewing.
