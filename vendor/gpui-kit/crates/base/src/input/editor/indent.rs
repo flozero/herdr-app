@@ -208,7 +208,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // HERDR (B44): Tab accepts the item of an open completion menu, as Enter does.
+        // HERDR (B45): Tab accepts the item of an open completion menu, as Enter does.
         if M::handle_context_menu_action(self, Box::new(IndentInline), window, cx) {
             return;
         }

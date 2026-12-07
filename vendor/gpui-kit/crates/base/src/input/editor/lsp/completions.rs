@@ -255,12 +255,12 @@ impl InputBaseState<EditorMode> {
         };
 
         if !provider.is_completion_trigger(start, new_text, cx) {
-            // HERDR (B46): the edit kept the menu open for this; it ends the word.
+            // HERDR (B47): the edit kept the menu open for this; it ends the word.
             self.hide_context_menu(cx);
             return;
         }
 
-        // HERDR (B45): a trigger character (`.`, `::`) isn't part of the word the
+        // HERDR (B46): a trigger character (`.`, `::`) isn't part of the word the
         // menu filters on: the word starts after it, so `std::` shows every item
         // and `std::c` those starting with `c`.
         let start = if new_text

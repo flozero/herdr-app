@@ -3453,7 +3453,7 @@ impl<M: InputModeKind> InputBaseState<M> {
     }
 
     pub(super) fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        // HERDR (B43): with nothing selected, cut each cursor's whole line, as VS Code does.
+        // HERDR (B44): with nothing selected, cut each cursor's whole line, as VS Code does.
         if self.is_multi_line() && !self.masked && self.selections.iter().all(|s| s.start == s.end)
         {
             self.cut_lines(window, cx);
@@ -3472,7 +3472,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.replace_text_in_range_silent(None, "", window, cx);
     }
 
-    /// HERDR (B43): cuts the line of every cursor, with its line break, and puts
+    /// HERDR (B44): cuts the line of every cursor, with its line break, and puts
     /// them on the clipboard one per line. The last line, which has no break
     /// after it, takes the one before it.
     fn cut_lines(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4020,7 +4020,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx.notify();
     }
 
-    /// HERDR (B41): VS Code's Ctrl-D. With one empty selection, selects the
+    /// HERDR (B42): VS Code's Ctrl-D. With one empty selection, selects the
     /// word at the caret (or just before it). Otherwise adds the next
     /// occurrence of the newest selection's text after it, wrapping to the
     /// start, as one more selection. Does nothing when every occurrence is
@@ -4755,7 +4755,7 @@ impl<M: InputModeKind> InputBaseState<M> {
 
         // Every edit invalidates provider responses for the previous document,
         // including deletion and indentation which do not trigger completion.
-        // HERDR (B46): except typing a letter of the word the completion menu
+        // HERDR (B47): except typing a letter of the word the completion menu
         // is for: the menu stays, filtered on the longer word, and
         // `on_text_typed` asks again (or closes it) right after.
         let continues_word = !self.silent_replace_text

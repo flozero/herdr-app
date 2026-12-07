@@ -311,7 +311,7 @@ impl EditorState {
         &mut self.extras.lsp
     }
 
-    /// HERDR (B42): fetch the semantic tokens again without an edit, for a
+    /// HERDR (B43): fetch the semantic tokens again without an edit, for a
     /// provider installed after the text, or a server that asks for a refresh
     /// (`workspace/semanticTokens/refresh`).
     pub fn refresh_semantic_tokens(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) {

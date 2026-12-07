@@ -186,7 +186,7 @@ impl InputBaseState<EditorMode> {
                         ..self.text.position_to_offset(&edit.replace.end);
                 }
             }
-            // HERDR (B44): the menu can still show items the server computed
+            // HERDR (B45): the menu can still show items the server computed
             // before the last keystrokes, whose range ends before the caret.
             // Stretch it over the word typed since, so the item replaces the
             // whole word instead of landing before its last letters.
@@ -203,7 +203,7 @@ impl InputBaseState<EditorMode> {
                 range.end = cursor;
             }
         } else if let Some(insert_text) = item.insert_text.as_ref() {
-            // HERDR (B44): replace the word typed so far, as the label does,
+            // HERDR (B45): replace the word typed so far, as the label does,
             // instead of inserting the whole text after it.
             new_text.clone_from(insert_text);
         }
