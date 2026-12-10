@@ -1,0 +1,115 @@
+%YAML 1.2
+---
+# HERDR: Terraform and OpenTofu (HCL), which syntect's default grammars lack.
+# Block types are `entity.name.type` (type), their labels `constant.other` (constant) and attributes `meta.mapping.key`
+# (property): the names tofu-ls's semantic tokens give them, so the colours stay when the tokens arrive.
+name: Terraform
+file_extensions: [tf, tofu, tfvars, hcl]
+scope: source.terraform
+
+variables:
+  ident: '[A-Za-z_][A-Za-z0-9_-]*'
+  label: '"[^"\n]*"|{{ident}}'
+
+contexts:
+  main:
+    # `resource "aws_s3_bucket" "logs" {`, `lifecycle {`: a block opens on its line.
+    - match: '^\s*({{ident}})(?=(?:\s+(?:{{label}}))*\s*\{)'
+      captures:
+        1: entity.name.type.block.terraform
+      push: block_labels
+    - include: expressions
+
+  block_labels:
+    - match: '{{label}}'
+      scope: constant.other.label.terraform
+    - match: '\{'
+      pop: true
+
+  comments:
+    - match: '#|//'
+      push:
+        - meta_scope: comment.line.terraform
+        - match: '$\n?'
+          pop: true
+    - match: '/\*'
+      push:
+        - meta_scope: comment.block.terraform
+        - match: '\*/'
+          pop: true
+
+  expressions:
+    - include: comments
+    - match: '(<<-?)({{ident}})\s*$\n?'
+      captures:
+        1: keyword.operator.heredoc.terraform
+        2: keyword.control.heredoc.terraform
+      push: heredoc
+    - match: '("(?:[^"\\\n]|\\.)*")\s*(=)(?![=>])'
+      captures:
+        1: meta.mapping.key.terraform
+        2: keyword.operator.assignment.terraform
+    - match: '({{ident}})\s*(=)(?![=>])'
+      captures:
+        1: meta.mapping.key.terraform
+        2: keyword.operator.assignment.terraform
+    - match: '"'
+      push: string
+    - match: '\b(?:true|false)\b'
+      scope: constant.language.boolean.terraform
+    - match: '\bnull\b'
+      scope: constant.language.null.terraform
+    - match: '\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b'
+      scope: constant.numeric.terraform
+    - match: '\b(?:for|in|if|else|endif|endfor)\b'
+      scope: keyword.control.terraform
+    - match: '\b(?:var|local|module|data|path|terraform|count|each|self)\b(?=\.)'
+      scope: variable.language.terraform
+    - match: '(?:provider::{{ident}}::)?{{ident}}(?=\()'
+      scope: support.function.terraform
+    - match: '\b(?:string|number|bool|any)\b'
+      scope: support.type.terraform
+    - match: '=>|==|!=|<=|>=|&&|\|\||\.\.\.|[-+*/%<>!?:]'
+      scope: keyword.operator.terraform
+
+  string:
+    - meta_scope: string.quoted.double.terraform
+    - match: '\\(?:[nrt"\\]|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8})|\$\$\{|%%\{'
+      scope: constant.character.escape.terraform
+    - include: template
+    - match: '"'
+      pop: true
+    - match: '$\n?'
+      pop: true
+
+  # The end is the heredoc's own token, alone on its line (`<<-` lets it be indented).
+  heredoc:
+    - meta_scope: string.unquoted.heredoc.terraform
+    - match: '^\s*(\2)\s*$\n?'
+      captures:
+        1: keyword.control.heredoc.terraform
+      pop: true
+    - include: template
+
+  # `${ … }` and `%{ if … }`: an expression again, not the string around it.
+  template:
+    - match: '[$%]\{~?'
+      scope: punctuation.section.interpolation.begin.terraform
+      push: interpolation
+
+  interpolation:
+    - clear_scopes: 1
+    - meta_scope: meta.interpolation.terraform
+    - match: '~?\}'
+      scope: punctuation.section.interpolation.end.terraform
+      pop: true
+    - match: '\{'
+      push: braces
+    - include: expressions
+
+  braces:
+    - match: '\}'
+      pop: true
+    - match: '\{'
+      push: braces
+    - include: expressions

@@ -15,7 +15,10 @@ use syntect::{
 static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(|| {
     let mut builder = SyntaxSet::load_defaults_newlines().into_builder();
     // HERDR: grammars the defaults lack.
-    for source in [include_str!("syntaxes/TOML.sublime-syntax")] {
+    for source in [
+        include_str!("syntaxes/TOML.sublime-syntax"),
+        include_str!("syntaxes/Terraform.sublime-syntax"),
+    ] {
         match SyntaxDefinition::load_from_str(source, true, None) {
             Ok(syntax) => builder.add(syntax),
             Err(error) => tracing::warn!("syntax grammar not loaded: {error}"),
@@ -429,6 +432,49 @@ mod tests {
         assert!(find_syntax("rs").is_some());
         assert!(find_syntax("unknown-language").is_none());
         assert!(find_syntax("toml").is_some());
+        for extension in ["tf", "tofu", "tfvars", "hcl"] {
+            assert!(find_syntax(extension).is_some(), "{extension} has a grammar");
+        }
+    }
+
+    #[test]
+    fn terraform_shows_blocks_attributes_and_expressions() {
+        let text = "# note\nresource \"aws_s3_bucket\" \"logs\" {\n  bucket = \"${var.prefix}-logs\" // x\n  count  = length(local.names) > 0 ? 1 : 0\n  tags   = { \"Team\" = true, n = 2.5 }\n  lifecycle {\n    prevent_destroy = null\n  }\n  policy = <<-EOT\n    { \"id\": \"${each.key}\" }\n  EOT\n  after = provider::aws::arn_parse(\"a\\n\")\n}\n/* end */\n";
+        let names = highlight_names("tf", text);
+        for expected in [
+            ("# note", "comment"),
+            ("resource", "type"),
+            ("\"aws_s3_bucket\"", "constant"),
+            ("\"logs\"", "constant"),
+            ("bucket", "property"),
+            ("var", "variable.language"),
+            ("-logs\"", "string"),
+            ("// x", "comment"),
+            ("count", "property"),
+            ("length", "function"),
+            ("local", "variable.language"),
+            (">", "operator"),
+            ("0", "number"),
+            ("\"Team\"", "property"),
+            ("true", "boolean"),
+            ("n", "property"),
+            ("2.5", "number"),
+            ("lifecycle", "type"),
+            ("prevent_destroy", "property"),
+            ("null", "constant"),
+            ("<<-", "operator"),
+            ("EOT", "keyword"),
+            ("each", "variable.language"),
+            ("after", "property"),
+            ("provider::aws::arn_parse", "function"),
+            ("\\n", "string.escape"),
+            ("/* end */", "comment"),
+        ] {
+            assert!(names.contains(&expected), "{expected:?} not in {names:?}");
+        }
+        // What `${ … }` holds is an expression, not the string around it; the heredoc ends at its token.
+        assert!(!names.iter().any(|(text, _)| text.contains("prefix")), "{names:?}");
+        assert!(!names.iter().any(|(text, name)| text.contains("after") && *name == "string"), "{names:?}");
     }
 
     #[test]
